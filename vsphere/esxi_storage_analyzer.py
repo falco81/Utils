@@ -16,7 +16,11 @@ Sections of the report
   * VIRTUAL DISKS  the busiest virtual disks
   * CPU & MEMORY   host CPU/RAM, ballooning/compression/swap, TOP VMs by CPU (incl. CPU Ready
                    and Co-Stop) and by memory (consumed/active/balloon/swapped)
-  * FINDINGS       automatic diagnosis with hints
+  * FINDINGS       automatic diagnosis with hints; latency verdicts use the p95 of the last
+                   "findings_window_min" minutes of history (short single spikes are only INFO)
+                   and name the VM that loaded the datastore during the slow samples; detects
+                   the NIC carrying iSCSI (port binding / traffic correlation), warns about USB
+                   NICs, link saturation and a free NIC usable for a 2nd path
   * GUEST INFO     (VMware Tools, read-only) OS, IP, filesystem fill level of every VM
   * IN-GUEST       (optional, SSH, read-only) for Linux VMs: which PROCESS inside the VM
                    reads/writes, per-disk await/util, iowait, PSI pressure, CPU breakdown,
@@ -40,6 +44,13 @@ measurement in the shell.
 
 VMs whose SSH requires OTP / 2FA / keyboard-interactive or password login are
 ignored (shown as skipped) - the script never prompts for or sends OTP codes.
+
+Connections: every ESXi host is connected ONCE at start (vSphere API session kept for the whole run,
+reconnected only when it fails / expires; a light keepalive runs every 5 min while the dashboard is
+idle). Every guest gets ONE persistent SSH connection (keepalive 30 s) that is reused for all
+measurements; the way to its shell (sudo / plain / stdin / PTY menu escape) is detected once and
+remembered. A dropped connection is re-established on the next measurement. Guests that refuse the
+key or want OTP are retried only after 15 min (unreachable after 2 min). All closed on exit.
 
 In-guest analysis is strictly READ-ONLY: only `cat`, `grep`, `hostname`, `sleep`
 on /proc and /sys are executed (optionally via `sudo -n` to see processes of all
@@ -184,6 +195,7 @@ DEFAULTS = {
     "gui": True,                 # open the fullscreen pywebview dashboard at the end
     "history_hours": 6,          # dashboard keeps per-sample history (20 s) for this many hours (in memory)
     "history_backfill_samples": 180,   # on start load the last N x 20 s from ESXi (180 = 1 h, ESXi keeps 1 h)
+    "findings_window_min": 15,   # latency verdicts = p95 over this many minutes of history (single spikes = info)
 }
 
 HOST_COUNTERS = [
@@ -1008,6 +1020,26 @@ def collect_inventory(si, host):
     except Exception:
         pass
 
+    # software / hardware iSCSI adapters and their port binding (vmk -> vmnic)
+    inv["iscsi"] = {"hbas": [], "bound": []}
+    try:
+        ism = getattr(host.configManager, "iscsiManager", None)
+        for hba in sd.hostBusAdapter or []:
+            if not isinstance(hba, vim.host.InternetScsiHba):
+                continue
+            inv["iscsi"]["hbas"].append(hba.device)
+            if ism is None:
+                continue
+            try:
+                for pi in ism.QueryBoundVnics(iScsiHbaName=hba.device) or []:
+                    pnic = getattr(pi, "pnicDevice", None) or getattr(getattr(pi, "pnic", None), "device", None)
+                    inv["iscsi"]["bound"].append({"hba": hba.device, "vmk": getattr(pi, "vnicDevice", None),
+                                                  "pnic": pnic})
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     props = ["name", "runtime.powerState", "runtime.host", "config.hardware.device", "config.template",
              "snapshot", "runtime.consolidationNeeded", "config.guestFullName",
              "guest.toolsRunningStatus", "guest.toolsVersionStatus2", "guest.guestFamily", "guest.guestFullName", "guest.hostName",
@@ -1432,11 +1464,17 @@ class History:
 
     def payload(self, label):
         """Columnar form for the web UI / export: t[], cpu[], mem[], ds{id:{n,v[]}}, vm{..}, dev{..}, nic{..}."""
+        return self.columns(label)
+
+    def columns(self, label, window_s=None):
+        """Like payload(); with window_s only the last window_s seconds (relative to the newest sample)."""
         with self.lock:
             h = self.data.get(label)
-            if not h:
+            if not h or not h["pts"]:
                 return None
             ts = sorted(h["pts"])
+            if window_s:
+                ts = [t for t in ts if t > ts[-1] - window_s]
             pts = [h["pts"][t] for t in ts]
             out = {"t": ts, "cpu": [p.get("cpu") for p in pts], "mem": [p.get("mem") for p in pts]}
             for grp in ("ds", "vm", "dev", "nic"):
@@ -1457,6 +1495,185 @@ def history_max_points(cfg):
         return max(30, int(float(cfg.get("history_hours", 6)) * 3600 / REALTIME_INTERVAL))
     except (TypeError, ValueError):
         return 1080
+
+
+def findings_window_s(cfg):
+    try:
+        return max(60.0, float(cfg.get("findings_window_min", 15)) * 60)
+    except (TypeError, ValueError):
+        return 900.0
+
+
+FIND_MIN_SAMPLES = 3          # fewer history samples -> verdict from the current window only
+
+
+def _p95(vals):
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return None
+    return v[max(0, math.ceil(0.95 * len(v)) - 1)]
+
+
+def _hhmm(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
+def ds_window_stats(hw, uuid, warn):
+    """Per-sample latency statistics of one datastore in the history window (None = not enough data)."""
+    o = ((hw or {}).get("ds") or {}).get(uuid)
+    if not o:
+        return None
+    rows = [(i, a) for i, a in enumerate(o["v"]) if a and (a[2] is not None or a[3] is not None)]
+    if len(rows) < FIND_MIN_SAMPLES:
+        return None
+    lat = {i: max(a[2] or 0, a[3] or 0) for i, a in rows}
+    bad = [i for i, l in lat.items() if l >= warn]
+    worst = sorted(lat.items(), key=lambda x: -x[1])[:3]
+    io = [a[0] or 0 for _, a in rows]
+    mb = [a[1] or 0 for _, a in rows]
+    return {"n": len(rows), "p95": _p95(lat.values()), "max": max(lat.values()), "bad": bad, "lat": lat,
+            "worst": [(hw["t"][i], l) for i, l in worst], "avg_i": sum(io) / len(io), "avg_m": sum(mb) / len(mb),
+            "bad_i": (sum(o["v"][i][0] or 0 for i in bad) / len(bad)) if bad else 0.0,
+            "bad_m": (sum(o["v"][i][1] or 0 for i in bad) / len(bad)) if bad else 0.0}
+
+
+def vms_on_ds(inv, ds_name):
+    return {m for m, v in inv["vms"].items() if any(d.get("ds") == ds_name for d in v["disks"].values())}
+
+
+def top_vms_during(hw, idxs, moids):
+    """[(avg IOPS, avg MB/s, name, moid)] of VMs (restricted to moids) over the given sample indexes."""
+    if not idxs:
+        return []
+    out = []
+    for moid, o in ((hw or {}).get("vm") or {}).items():
+        if moids is not None and moid not in moids:
+            continue
+        io = [o["v"][i][0] or 0 for i in idxs if o["v"][i]]
+        mb = [o["v"][i][1] or 0 for i in idxs if o["v"][i]]
+        if io:
+            out.append((sum(io) / len(idxs), sum(mb) / len(idxs), o["n"], moid))
+    return sorted(out, reverse=True)
+
+
+def storage_key(inv, uuid):
+    """Group datastores by backing storage: vendor/model of the LUN (all LUNs of one Synology) or NFS server."""
+    ds = inv["datastores"][uuid]
+    for e in ds.get("extents") or []:
+        d = inv["devices"].get(e)
+        if d and d.get("type") in ("iSCSI", "FC"):
+            return f"{d['type']}:{d.get('vendor', '').upper()}"
+    return None
+
+
+def array_load_during(peers, inv, uuid, bad_ts, win_s):
+    """Load on the same storage (all hosts, all LUNs of that array) during the slow samples of one datastore."""
+    key = storage_key(inv, uuid)
+    if not key or not bad_ts or not peers:
+        return None
+    tot = defaultdict(lambda: [0.0, 0.0])
+    vm = defaultdict(lambda: [0.0, 0.0, set()])
+    for p in peers:
+        hwp = HISTORY.columns(p["label"], win_s)
+        if not hwp:
+            continue
+        uu = [u for u in p["inv"]["datastores"] if storage_key(p["inv"], u) == key]
+        names = {p["inv"]["datastores"][u]["name"] for u in uu}
+        vds = {m: {d.get("ds") for d in v["disks"].values()} & names for m, v in p["inv"]["vms"].items()}
+        vds = {m: x for m, x in vds.items() if x}
+        for i, t in enumerate(hwp["t"]):
+            for u in uu:
+                o = (hwp.get("ds") or {}).get(u)
+                a = o["v"][i] if o else None
+                if a:
+                    tot[t][0] += a[0] or 0
+                    tot[t][1] += a[1] or 0
+            if t in bad_ts:
+                for m, dsn in vds.items():
+                    o = (hwp.get("vm") or {}).get(m)
+                    a = o["v"][i] if o else None
+                    if a:
+                        r = vm[(p["label"], o["n"])]
+                        r[0] += a[0] or 0
+                        r[1] += a[1] or 0
+                        r[2] |= dsn
+    bt = [t for t in bad_ts if t in tot]
+    if not bt or len(tot) < FIND_MIN_SAMPLES:
+        return None
+    nb = len(bt)
+    bi = sum(tot[t][0] for t in bt) / nb
+    bm = sum(tot[t][1] for t in bt) / nb
+    allm = sorted(v[1] for v in tot.values())
+    base_m = allm[len(allm) // 2]
+    top = sorted(((r[0] / nb, r[1] / nb, n, h, ", ".join(sorted(r[2]))) for (h, n), r in vm.items()),
+                 key=lambda x: (x[1], x[0]), reverse=True)
+    burst = bool(top) and bm >= max(3 * base_m, 2.0) and top[0][1] >= 0.4 * bm
+    return {"key": key.split(":", 1)[-1] or key, "n": nb, "iops": bi, "mbs": bm, "base_m": base_m, "top": top,
+            "burst": burst}
+
+
+def dev_window_stats(hw, cn):
+    o = ((hw or {}).get("dev") or {}).get(cn)
+    if not o:
+        return None
+    rows = [a for a in o["v"] if a]
+    if len(rows) < FIND_MIN_SAMPLES:
+        return None
+    return {"n": len(rows), "davg": _p95(a[1] for a in rows), "kavg": _p95(a[2] for a in rows),
+            "qavg": _p95(a[3] for a in rows)}
+
+
+def is_usb_nic(name, info):
+    drv = (info or {}).get("driver", "").lower()
+    return name.lower().startswith("vusb") or "usb" in drv or drv in ("uether", "cdce", "r8152", "ax88179_178a")
+
+
+def _corr(a, b):
+    n = len(a)
+    if n < 3:
+        return None
+    ma, mb = sum(a) / n, sum(b) / n
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va <= 0 or vb <= 0:
+        return None
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / math.sqrt(va * vb)
+
+
+def detect_iscsi_path(inv, hall):
+    """Which vmnic(s) carry iSCSI: port binding (exact) or correlation of NIC traffic with iSCSI MB/s."""
+    out = {"nics": [], "how": None, "usb": [], "corr": {}, "peak": {}}
+    bound = sorted({b["pnic"] for b in (inv.get("iscsi") or {}).get("bound", []) if b.get("pnic")})
+    iscsi_ds = [u for u, d in inv["datastores"].items() if "iSCSI" in (d.get("type") or "")]
+    if bound:
+        out.update(nics=bound, how="iSCSI port binding")
+    elif hall and iscsi_ds and len(hall["t"]) >= 20:
+        n = len(hall["t"])
+        st = [0.0] * n
+        for u in iscsi_ds:
+            for i, a in enumerate(((hall.get("ds") or {}).get(u) or {}).get("v") or []):
+                if a:
+                    st[i] += a[1] or 0
+        if max(st) >= 0.5:
+            for nic, o in (hall.get("nic") or {}).items():
+                x = [((a[0] or 0) + (a[1] or 0)) if a else 0.0 for a in o["v"]]
+                c = _corr(x, st)
+                if c is not None:
+                    out["corr"][nic] = round(c, 3)
+            hits = sorted([n_ for n_, c in out["corr"].items() if c >= 0.9], key=lambda n_: -out["corr"][n_])
+            if hits:
+                out.update(nics=hits, how="traffic correlation " + ", ".join(f"{n_} {out['corr'][n_]:.2f}"
+                                                                            for n_ in hits))
+    for nic in out["nics"]:
+        info = inv["nics"].get(nic, {})
+        if is_usb_nic(nic, info):
+            out["usb"].append(nic)
+        o = ((hall or {}).get("nic") or {}).get(nic)
+        if o:
+            pk = max(((max(a[0] or 0, a[1] or 0), i) for i, a in enumerate(o["v"]) if a), default=None)
+            if pk:
+                out["peak"][nic] = {"mbs": pk[0], "t": hall["t"][pk[1]], "idx": pk[1]}
+    return out
 
 
 def backfill_history(ctxs, cfg, samples):
@@ -2039,53 +2256,162 @@ def ssh_pty_escape(tr, cmd, keys, delay, first_timeout, total_timeout):
         chan.close()
 
 
+# ---------------------------------------------------------------- persistent SSH connections (one per VM)
+_SSH_POOL = {}        # moid -> {"tr", "ip", "info", "ips", "method", "since"}
+_SSH_BAD = {}         # moid -> (retry_at_epoch, kind, message, ip)   negative cache: OTP / auth / unreachable
+_SSH_LOCK = threading.Lock()
+SSH_RETRY_S = {"otp": 900, "auth": 900, "tools": 900, "net": 120}
+SSH_KEEPALIVE_S = 30
+
+
+def _ssh_drop(moid):
+    with _SSH_LOCK:
+        e = _SSH_POOL.pop(moid, None)
+    if e:
+        try:
+            e["tr"].close()
+        except Exception:
+            pass
+
+
+def close_ssh_pool():
+    with _SSH_LOCK:
+        items = list(_SSH_POOL.values())
+        _SSH_POOL.clear()
+    for e in items:
+        try:
+            e["tr"].close()
+        except Exception:
+            pass
+
+
+atexit.register(close_ssh_pool)
+
+
+def _ssh_get(target, pkey, cfg):
+    """Pooled transport for a VM: reuse while alive, (re)connect otherwise. Returns (entry, fresh)."""
+    moid, ips = target["moid"], tuple(target["ips"])
+    with _SSH_LOCK:
+        e = _SSH_POOL.get(moid)
+    if e and e["ips"] == ips and e["tr"].is_active():
+        return e, False
+    if e:
+        _ssh_drop(moid)
+    tr, ip, info = ssh_connect_any(list(ips), pkey, cfg)
+    try:
+        tr.set_keepalive(SSH_KEEPALIVE_S)
+    except Exception:
+        pass
+    e = {"tr": tr, "ip": ip, "info": info, "ips": ips, "method": None, "since": time.time(), "pkey": pkey}
+    with _SSH_LOCK:
+        _SSH_POOL[moid] = e
+    return e, True
+
+
+def _ssh_ensure(e, cfg):
+    """Menu-type login shells may close the connection after a failed exec - reconnect to the same IP."""
+    if e["tr"].is_active():
+        return
+    try:
+        e["tr"].close()
+    except Exception:
+        pass
+    tr, _ip, _ = ssh_connect_any([e["ip"]], e["pkey"], cfg)
+    try:
+        tr.set_keepalive(SSH_KEEPALIVE_S)
+    except Exception:
+        pass
+    e["tr"], e["since"] = tr, time.time()
+
+
+def _ssh_run(e, method, script, cfg, want_sudo, first_t, total_t):
+    tr = e["tr"]
+    if method == "sudo":
+        return ssh_exec(tr, _payload_cmd(script, False).replace("| sh", "| sudo -n sh"), first_t, total_t)
+    if method == "plain":
+        return ssh_exec(tr, _payload_cmd(script, False), first_t, total_t)
+    if method == "stdin_sudo":
+        return ssh_exec(tr, "sudo -n sh -s", first_t, total_t, stdin_text=script)
+    if method == "stdin":
+        return ssh_exec(tr, "sh -s", first_t, total_t, stdin_text=script)
+    if method == "pty":
+        return ssh_pty_escape(tr, _payload_cmd(script, want_sudo), cfg.get("guest_escape_keys") or [],
+                              float(cfg.get("guest_escape_delay_s", 1.0)), first_t, total_t)
+    return ""
+
+
+def _ssh_detect(e, res, script, cfg, want_sudo, first_t, total_t):
+    """First contact with a guest: find out how a shell is reached. Returns (output, method or None)."""
+    run = lambda m: _ssh_run(e, m, script, cfg, want_sudo, first_t, total_t)   # noqa: E731
+    if want_sudo:
+        out = run("sudo")
+        if "@@DONE" in out:
+            return out, "sudo"
+    out = run("plain")
+    if "@@DONE" in out:
+        return out, "plain"
+    _ssh_ensure(e, cfg)
+    probe = ssh_exec(e["tr"], PROBE_CMD, first_t, first_t + 5, done=b"@@PROBE_END", first=b"@@PROBE_END")
+    if "@@PROBE_END" in probe:                     # a normal shell answered (tool probe without base64)
+        missing = re.findall(r"MISSING:(\S+)", probe)
+        res["missing_tools"] = missing
+        core = GUEST_CORE_TOOLS & set(missing)
+        if core:
+            raise RuntimeError(f"required tools missing in guest: {', '.join(sorted(core))}")
+        if "base64" in missing:                    # normal shell confirmed -> safe to feed the script via stdin
+            for m in (["stdin_sudo", "stdin"] if want_sudo else ["stdin"]):
+                out = run(m)
+                if "@@DONE" in out:
+                    return out, m
+    if cfg.get("guest_escape_keys") and "missing_tools" not in res:
+        _ssh_ensure(e, cfg)                        # special login CLI? escape it in an interactive PTY
+        out = run("pty")
+        if "@@DONE" in out:
+            return out, "pty"
+    return out, None
+
+
 def ssh_collect(target, pkey, cfg, sample_s):
     import paramiko
-    res = {"name": target["name"], "ip": ", ".join(target["ips"]), "moid": target["moid"], "error": None,
+    moid = target["moid"]
+    res = {"name": target["name"], "ip": ", ".join(target["ips"]), "moid": moid, "error": None,
            "skipped": None, "sudo": False}
-    tr = None
+    bad = _SSH_BAD.get(moid)
+    if bad and bad[0] > time.time():               # failed recently - do not hammer the guest every 20 s
+        left = max(1, int((bad[0] - time.time()) / 60 + 0.99))
+        res["ip"] = bad[3] or res["ip"]
+        msg = f"{bad[2]} (cached - next try in {left} min)"
+        if bad[1] == "otp":
+            res["skipped"] = msg
+        else:
+            res["error"] = msg
+        return res
+    script = GUEST_SCRIPT.replace("__SLEEP__", str(int(sample_s)))
+    first_t = float(cfg.get("guest_timeout_s", 10))
+    total_t = sample_s + 60
+    want_sudo = bool(cfg.get("guest_sudo")) and cfg.get("guest_user", "root") != "root"
+    keys = cfg.get("guest_escape_keys") or []
     try:
-        tr, used_ip, info = ssh_connect_any(target["ips"], pkey, cfg)
-        res["ip"] = used_ip
-        res["ip_info"] = info
-        script = GUEST_SCRIPT.replace("__SLEEP__", str(int(sample_s)))
-        first_t = float(cfg.get("guest_timeout_s", 10))
-        total_t = sample_s + 60
-        want_sudo = bool(cfg.get("guest_sudo")) and cfg.get("guest_user", "root") != "root"
+        e, fresh = _ssh_get(target, pkey, cfg)
+        res["ip"], res["ip_info"] = e["ip"], e["info"]
         out = ""
-        if want_sudo:
-            out = ssh_exec(tr, _payload_cmd(script, False).replace("| sh", "| sudo -n sh"), first_t, total_t)
-            res["sudo"] = "@@DONE" in out
+        if e["method"]:                            # known way to the shell - run directly
+            try:
+                out = _ssh_run(e, e["method"], script, cfg, want_sudo, first_t, total_t)
+            except Exception:
+                out = ""
+            if "@@DONE" not in out:                # connection lost or guest changed -> detect again
+                e["method"] = None
+                _ssh_ensure(e, cfg)
+                fresh = True
         if "@@DONE" not in out:
-            out = ssh_exec(tr, _payload_cmd(script, False), first_t, total_t)
-        if "@@DONE" not in out:
-            # did a normal shell answer at all? (tool probe without base64)
-            if not tr.is_active():
-                tr.close()
-                tr, used_ip, _ = ssh_connect_any([used_ip], pkey, cfg)
-            probe = ssh_exec(tr, PROBE_CMD, first_t, first_t + 5, done=b"@@PROBE_END", first=b"@@PROBE_END")
-            if "@@PROBE_END" in probe:
-                missing = re.findall(r"MISSING:(\S+)", probe)
-                res["missing_tools"] = missing
-                core = GUEST_CORE_TOOLS & set(missing)
-                if core:
-                    raise RuntimeError(f"required tools missing in guest: {', '.join(sorted(core))}")
-                if "base64" in missing:
-                    # normal shell confirmed -> safe to feed the script via stdin
-                    out = ssh_exec(tr, "sudo -n sh -s" if want_sudo else "sh -s", first_t, total_t,
-                                   stdin_text=script)
-                    if "@@DONE" not in out and want_sudo:
-                        out = ssh_exec(tr, "sh -s", first_t, total_t, stdin_text=script)
-        keys = cfg.get("guest_escape_keys") or []
-        if "@@DONE" not in out and keys and "missing_tools" not in res:
-            # no plain shell answered -> special login CLI? escape it in an interactive PTY
-            if not tr.is_active():
-                tr.close()
-                tr, used_ip, _ = ssh_connect_any([used_ip], pkey, cfg)
-            out = ssh_pty_escape(tr, _payload_cmd(script, want_sudo), keys,
-                                 float(cfg.get("guest_escape_delay_s", 1.0)), first_t, total_t)
-            if "@@DONE" in out:
-                res["note"] = f"special login CLI escaped with keys {' '.join(map(str, keys))}"
+            out, e["method"] = _ssh_detect(e, res, script, cfg, want_sudo, first_t, total_t)
+        age = int(time.time() - e["since"])
+        res["conn"] = ("new SSH connection" if fresh else
+                       f"reused SSH connection (open {age // 60} min {age % 60} s)") + \
+            (f", shell via {e['method']}" if e["method"] else "")
+        if e["method"] == "pty":
+            res["note"] = f"special login CLI escaped with keys {' '.join(map(str, keys))}"
         if "@@DONE" not in out:
             raise RuntimeError("no shell reached (special login CLI? adjust \"guest_escape_keys\" in JSON)")
         tm = re.search(r"@@TOOLS\s*\n(.*?)@@OS", out, re.S)
@@ -2096,24 +2422,33 @@ def ssh_collect(target, pkey, cfg, sample_s):
                 raise RuntimeError(f"required tools missing in guest: {', '.join(sorted(core))}")
         try:
             res.update(parse_guest_output(out, sample_s))
-        except (IndexError, ValueError) as e:
-            raise RuntimeError(f"unexpected output from guest ({type(e).__name__}) - missing tools or /proc "
+        except (IndexError, ValueError) as ex:
+            raise RuntimeError(f"unexpected output from guest ({type(ex).__name__}) - missing tools or /proc "
                                f"restrictions?")
         if want_sudo:
             res["sudo"] = res.get("remote_user") == "root"
             if not res["sudo"]:
                 res["note"] = (res.get("note", "") + "; " if res.get("note") else "") + \
                     "sudo -n not permitted - only own processes visible"
-    except OtpRequired as e:
-        res["ip"] = getattr(e, "used_ip", res["ip"])
-        res["skipped"] = f"SSH requires OTP / interactive login - ignored ({e})"
+        _SSH_BAD.pop(moid, None)
+    except OtpRequired as ex:
+        res["ip"] = getattr(ex, "used_ip", res["ip"])
+        res["skipped"] = f"SSH requires OTP / interactive login - ignored ({ex})"
+        _SSH_BAD[moid] = (time.time() + SSH_RETRY_S["otp"], "otp", res["skipped"], res["ip"])
+        _ssh_drop(moid)
     except paramiko.AuthenticationException:
         res["error"] = f"authentication failed for user '{cfg.get('guest_user')}' (key not authorized?)"
-    except Exception as e:
-        res["error"] = f"{type(e).__name__}: {e}"
-    finally:
-        if tr is not None:
-            tr.close()
+        _SSH_BAD[moid] = (time.time() + SSH_RETRY_S["auth"], "auth", res["error"], res["ip"])
+        _ssh_drop(moid)
+    except ConnectionError as ex:
+        res["error"] = f"ConnectionError: {ex}"
+        _SSH_BAD[moid] = (time.time() + SSH_RETRY_S["net"], "net", res["error"], res["ip"])
+        _ssh_drop(moid)
+    except Exception as ex:
+        res["error"] = f"{type(ex).__name__}: {ex}"
+        if "required tools missing" in str(ex):
+            _SSH_BAD[moid] = (time.time() + SSH_RETRY_S["tools"], "tools", res["error"], res["ip"])
+        _ssh_drop(moid)                            # unknown state -> fresh connection next time
     return res
 
 
@@ -2244,6 +2579,8 @@ def render_guests(guests, skipped, cfg):
             print("    " + col(f"IPv4 tested: {', '.join(ipi['tried'])}  -> used {g['ip']}", Style.DIM)
                   + (col(f"  (unreachable: {', '.join(ipi['unreachable'])})", Style.DIM) if ipi.get("unreachable")
                      else ""))
+        if g.get("conn"):
+            print("    " + col(g["conn"], Style.DIM))
         if g.get("note"):
             print("    " + col(g["note"], Fore.YELLOW))
         elif g.get("remote_user") not in ("root", "") and not g.get("sudo"):
@@ -2429,7 +2766,11 @@ def render(inv, res, cfg, live=False, findings=None, label=None):
         u = r["util"]
         ucol = Fore.RED + Style.BRIGHT if u is not None and u * 100 >= cfg["nic_util_warn_pct"] else \
             Fore.YELLOW if u is not None and u >= 0.6 else Fore.GREEN
-        rows.append([nic, f"{r['speed']} Mb" if r["speed"] else ("down", Fore.RED),
+        ipn = (res.get("iscsi_path") or {}).get("nics") or []
+        tagn = nic + (" [iSCSI" + (", USB" if nic in (res.get("iscsi_path") or {}).get("usb", []) else "") + "]"
+                      if nic in ipn else "")
+        rows.append([(tagn, Fore.YELLOW if nic in (res.get("iscsi_path") or {}).get("usb", []) else ""),
+                     f"{r['speed']} Mb" if r["speed"] else ("down", Fore.RED),
                      f_num(r["rx"]), f_num(r["tx"]), (f_pct(u), ucol),
                      (f_int(r["drops"]), Fore.YELLOW if r["drops"] else Style.DIM),
                      (f_int(r["errors"]), Fore.RED if r["errors"] else Style.DIM)])
@@ -2509,6 +2850,8 @@ def render(inv, res, cfg, live=False, findings=None, label=None):
     section("FINDINGS")
     if findings is None:
         findings = build_findings(inv, res, cfg)
+    if res.get("findings_basis"):
+        print(col("  " + res["findings_basis"], Style.DIM))
     tags = {"crit": ("[CRIT]", Fore.RED + Style.BRIGHT), "warn": ("[WARN]", Fore.YELLOW),
             "info": ("[INFO]", Fore.CYAN), "ok": ("[ OK ]", Fore.GREEN)}
     for sev, msg in findings:
@@ -2620,10 +2963,19 @@ def cpu_mem_findings(inv, res, cfg):
     return F
 
 
-def build_findings(inv, res, cfg):
+def build_findings(inv, res, cfg, hw=None, hall=None, label=None, peers=None):
+    """hw = history of the findings window, hall = whole history (HISTORY.columns); both optional.
+    peers = all analyzed host contexts (for the storage-array view across hosts and LUNs)."""
     F = []
     warn, crit = cfg["latency_warn_ms"], cfg["latency_crit_ms"]
     now = datetime.now(timezone.utc)
+    win_min = findings_window_s(cfg) / 60
+    nsamp = len((hw or {}).get("t") or [])
+    res["findings_basis"] = (f"latency verdicts: p95 of the last {win_min:.0f} min ({nsamp} x {REALTIME_INTERVAL} s "
+                             f"samples); short single spikes are reported as INFO"
+                             if nsamp >= FIND_MIN_SAMPLES else
+                             f"latency verdicts: current window only ({res['samples']} x {REALTIME_INTERVAL} s) - "
+                             f"not enough history yet")
 
     for uuid, ds in inv["datastores"].items():
         r = res["ds"][uuid]
@@ -2636,40 +2988,91 @@ def build_findings(inv, res, cfg):
                                   f"For iSCSI also check that the Synology volume behind a thin LUN is not full."))
             elif fp < 0.20:
                 F.append(("warn", f"Datastore '{ds['name']}' has only {fp:.0%} free space."))
-        lat = max([x for x in (r["r_lat"], r["w_lat"]) if x is not None], default=None)
-        if lat is None or lat < warn:
-            continue
-        lvl = "crit" if lat >= crit else "warn"
-        F.append((lvl, f"Datastore '{ds['name']}' ({ds['type']}): latency R {f_num(r['r_lat'])} / "
-                       f"W {f_num(r['w_lat'])} ms (peak {f_num(r['max_lat'])}) at {f_int(r['iops'])} IOPS, "
-                       f"{f_num(r['mbs'])} MB/s."))
         cons = sorted(res["consumers"].get(uuid, []), key=lambda x: x[1]["iops"] + x[1]["mbs"] * 10, reverse=True)
+        st = ds_window_stats(hw, uuid, warn)
         tot_i, tot_m = r["iops"] or 0, r["mbs"] or 0
-        if cons and (tot_i >= 1 or tot_m >= 0.1):
-            moid, b = cons[0]
-            si_ = b["iops"] / tot_i if tot_i >= 1 else 0
-            sm_ = b["mbs"] / tot_m if tot_m >= 0.1 else 0
-            if max(si_, sm_) >= 0.4:
-                F.append((lvl, f"   -> main load generator: VM '{res['vm'][moid]['name']}' "
-                               f"({min(si_, 1):.0%} of IOPS, {min(sm_, 1):.0%} of throughput)."))
-                g = (res.get("guests") or {}).get(moid)
-                if g and not g.get("error") and g.get("procs"):
-                    top = ", ".join(f"{p['comm']}[{p['pid']}] R {f_num(p['r_mbs'], 1)}/W {f_num(p['w_mbs'], 1)} MB/s"
-                                    for p in g["procs"][:3])
-                    F.append((lvl, f"   -> inside that VM the IO comes from: {top}"))
-            else:
-                names = ", ".join(res["vm"][m]["name"] for m, _ in cons[:3])
-                F.append(("info", f"   -> load is spread over several VMs; biggest: {names}."))
+        if st:                                          # ---- verdict from history (p95 of the window)
+            if st["p95"] is None or st["p95"] < warn:
+                if st["max"] >= warn:
+                    worst = ", ".join(f"{_hhmm(t)} {l:.0f} ms" for t, l in st["worst"] if l >= warn)
+                    F.append(("info", f"Datastore '{ds['name']}' ({ds['type']}): {len(st['bad'])} short latency "
+                                      f"spike(s) in the last {win_min:.0f} min ({worst}) - p95 {f_num(st['p95'])} ms "
+                                      f"is OK."))
+                continue
+            lvl = "crit" if st["p95"] >= crit else "warn"
+            worst = ", ".join(f"{_hhmm(t)} {l:.0f} ms" for t, l in st["worst"])
+            F.append((lvl, f"Datastore '{ds['name']}' ({ds['type']}): latency p95 {f_num(st['p95'])} ms over the last "
+                           f"{win_min:.0f} min ({len(st['bad'])}/{st['n']} samples >= {warn:g} ms; worst {worst}); "
+                           f"now R {f_num(r['r_lat'])} / W {f_num(r['w_lat'])} ms."))
+            top = top_vms_during(hw, st["bad"], vms_on_ds(inv, ds["name"]))
+            bad_ts = {hw["t"][i] for i in st["bad"]}
+            arr = array_load_during(peers or ([{"label": label, "inv": inv}] if label else []), inv, uuid, bad_ts,
+                                    findings_window_s(cfg))
+            own_low = st["bad_i"] < 20 and st["bad_m"] < 2
+            if arr and arr["burst"]:
+                ai, am, an, ah, ads = arr["top"][0]
+                same = top and top[0][2] == an and (ah == label or not label)
+                if not same:
+                    F.append((lvl, f"   -> the slow samples coincide with a load burst on the same storage "
+                                   f"({arr['key']}): VM '{an}' on {ah} ({ads}) {f_int(ai)} IOPS / {f_num(am)} MB/s = "
+                                   f"{min(am / arr['mbs'], 1):.0%} of all traffic to that storage then "
+                                   f"({f_num(arr['mbs'])} MB/s vs. typical {f_num(arr['base_m'])} MB/s)."))
+            if own_low:
+                F.append(("info", f"   -> this host itself put little load on it during the slow samples "
+                                  f"({f_int(st['bad_i'])} IOPS / {f_num(st['bad_m'])} MB/s)."))
+            if top and st["bad_i"] >= 1 and not own_low:
+                ti, tm_, vname, _m = top[0]
+                sh = min(ti / st["bad_i"], 1.0) if st["bad_i"] else 0
+                if sh >= 0.4:
+                    F.append((lvl, f"   -> during the slow samples the load came mainly from VM '{vname}': avg "
+                                   f"{f_int(ti)} IOPS / {f_num(tm_)} MB/s ({sh:.0%} of this host's IOPS on the "
+                                   f"datastore, which then ran {f_int(st['bad_i'])} IOPS / {f_num(st['bad_m'])} MB/s)."))
+                else:
+                    F.append(("info", "   -> during the slow samples the load was spread; biggest: "
+                              + ", ".join(f"{n} {f_int(i)} IOPS" for i, _x, n, _y in top[:3]) + "."))
+                g = next(((res.get("guests") or {}).get(m) for i, _x, n, m in top[:1]), None)
+                procs = [p for p in (g or {}).get("procs") or [] if p["r_mbs"] + p["w_mbs"] >= 0.05]
+                if g and not g.get("error") and procs:
+                    F.append((lvl, "   -> inside that VM (current sample) the IO comes from: " + ", ".join(
+                        f"{p['comm']}[{p['pid']}] R {f_num(p['r_mbs'], 1)}/W {f_num(p['w_mbs'], 1)} MB/s"
+                        for p in procs[:3])))
+            tot_i, tot_m = (arr["iops"], arr["mbs"]) if arr else (st["bad_i"], st["bad_m"])
+        else:                                           # ---- no history yet: current window
+            lat = max([x for x in (r["r_lat"], r["w_lat"]) if x is not None], default=None)
+            if lat is None or lat < warn:
+                continue
+            lvl = "crit" if lat >= crit else "warn"
+            F.append((lvl, f"Datastore '{ds['name']}' ({ds['type']}): latency R {f_num(r['r_lat'])} / "
+                           f"W {f_num(r['w_lat'])} ms (peak {f_num(r['max_lat'])}) at {f_int(r['iops'])} IOPS, "
+                           f"{f_num(r['mbs'])} MB/s."))
+            if cons and (tot_i >= 1 or tot_m >= 0.1):
+                moid, b = cons[0]
+                si_ = b["iops"] / tot_i if tot_i >= 1 else 0
+                sm_ = b["mbs"] / tot_m if tot_m >= 0.1 else 0
+                if max(si_, sm_) >= 0.4:
+                    F.append((lvl, f"   -> main load generator: VM '{res['vm'][moid]['name']}' "
+                                   f"({min(si_, 1):.0%} of IOPS, {min(sm_, 1):.0%} of throughput)."))
+                    g = (res.get("guests") or {}).get(moid)
+                    procs = [p for p in (g or {}).get("procs") or [] if p["r_mbs"] + p["w_mbs"] >= 0.05]
+                    if g and not g.get("error") and procs:
+                        F.append((lvl, "   -> inside that VM the IO comes from: " + ", ".join(
+                            f"{p['comm']}[{p['pid']}] R {f_num(p['r_mbs'], 1)}/W {f_num(p['w_mbs'], 1)} MB/s"
+                            for p in procs[:3])))
+                else:
+                    names = ", ".join(res["vm"][m]["name"] for m, _ in cons[:3])
+                    F.append(("info", f"   -> load is spread over several VMs; biggest: {names}."))
+        cur_i = r["iops"] or 0
         vm_i = sum(b["iops"] for _, b in cons)
-        if tot_i >= 20 and vm_i / tot_i < 0.5:
-            F.append(("warn", f"   -> {1 - vm_i / tot_i:.0%} of IO on this datastore does NOT come from running VMs: "
+        if cur_i >= 20 and vm_i / cur_i < 0.5:
+            F.append(("warn", f"   -> {1 - vm_i / cur_i:.0%} of IO on this datastore does NOT come from running VMs: "
                               f"backup via NBD/hot-add, Storage vMotion/clone, VMFS UNMAP, or another host using "
                               f"the same LUN."))
         if ds.get("shared_with"):
             F.append(("warn", f"   -> this datastore is also mounted on: {', '.join(ds['shared_with'])} - their load "
                               f"hits the same LUN, see CROSS-HOST section."))
         if tot_i < 150 and tot_m < 15:
-            F.append(("warn", "   -> latency is high although the load is LOW -> the bottleneck is outside the VMs. "
+            F.append(("warn", "   -> latency is high although the load " + ("on the whole storage " if st else "")
+                      + "is LOW -> the bottleneck is outside the VMs. "
                               "For Synology check: RAID rebuild / data scrubbing, failing disk (SMART), SSD cache, "
                               "snapshot replication, Hyper Backup / Active Backup, other iSCSI initiators, "
                               "NAS CPU/RAM (Resource Monitor)."))
@@ -2677,6 +3080,9 @@ def build_findings(inv, res, cfg):
         if snapped:
             F.append(("warn", f"   -> VMs on this datastore running on snapshots: {', '.join(snapped[:5])}."))
 
+    ip = res.get("iscsi_path") or {}
+    free_nics = [n for n, x in inv["nics"].items()
+                 if n not in ip.get("nics", []) and x.get("speed") and not is_usb_nic(n, x)]
     for cn, d in inv["devices"].items():
         r = res["dev"][cn]
         name = f"{d['type']} device {trunc(cn, 40)} ({', '.join(d['datastores']) or 'no datastore'})"
@@ -2684,7 +3090,15 @@ def build_findings(inv, res, cfg):
         if p and p.get("dead"):
             F.append(("crit", f"{name}: {p['dead']} DEAD path(s) of {p['total']} - check iSCSI network / NAS."))
         elif p and d["type"] == "iSCSI" and p["total"] == 1:
-            F.append(("info", f"{name}: single iSCSI path - no MPIO redundancy / load balancing."))
+            hint = (f" Free NIC(s) {', '.join(free_nics)}: iSCSI port binding with a 2nd vmkernel on it + Round Robin "
+                    f"would add a path and spread the load." if free_nics and ip.get("nics") else "")
+            F.append(("info", f"{name}: single iSCSI path - no MPIO redundancy / load balancing.{hint}"))
+        if d["type"] == "USB" and not d["datastores"]:
+            continue                                    # ESXi boot flash drive - irrelevant for VM storage
+        dv = dev_window_stats(hw, cn)
+        if dv:
+            r = dict(r, davg=dv["davg"], kavg=dv["kavg"], qavg=dv["qavg"])
+            name += f" [p95 {win_min:.0f} min]"
         if r["aborts"]:
             F.append(("crit", f"{name}: {f_int(r['aborts'])} SCSI command(s) ABORTED - storage did not answer in "
                               f"time (array overloaded or network problem)."))
@@ -2701,6 +3115,27 @@ def build_findings(inv, res, cfg):
             F.append(("warn", f"{name}: QAVG {f_num(r['qavg'])} ms -> IOs waiting in ESXi queue, device queue "
                               f"depth exhausted (one VM flooding the LUN or array too slow)."))
 
+    for nic in ip.get("nics", []):
+        info = inv["nics"].get(nic, {})
+        speed = info.get("speed") or 0
+        if nic in ip.get("usb", []):
+            alt = (f" Move the iSCSI vmkernel to {', '.join(free_nics)}, or bind both NICs (port binding + Round "
+                   f"Robin)." if free_nics else " Use an onboard / PCIe NIC for iSCSI if possible.")
+            F.append(("warn", f"iSCSI runs over USB NIC {nic} ({ip.get('how')}) - USB adapters add latency and CPU "
+                              f"load and top out around 90-110 MB/s.{alt}"))
+        pk = (ip.get("peak") or {}).get(nic)
+        if pk and speed:
+            util = pk["mbs"] * 8 / speed
+            if util >= 0.7 or (nic in ip.get("usb", []) and pk["mbs"] >= 80):
+                lat_then = []
+                for u, dsx in inv["datastores"].items():
+                    o = ((hall or {}).get("ds") or {}).get(u)
+                    a = o["v"][pk["idx"]] if o and pk["idx"] < len(o["v"]) else None
+                    if a and "iSCSI" in dsx["type"]:
+                        lat_then.append(f"{dsx['name']} {max(a[2] or 0, a[3] or 0):.0f} ms")
+                F.append(("warn", f"iSCSI NIC {nic} peaked at {pk['mbs']:.0f} MB/s ({util:.0%} of {speed} Mb/s) at "
+                                  f"{_hhmm(pk['t'])} - the link is the limit during load bursts"
+                                  + (f" (latency then: {', '.join(lat_then)})." if lat_then else ".")))
     for nic, r in res["nic"].items():
         if r["util"] is not None and r["util"] * 100 >= cfg["nic_util_warn_pct"]:
             F.append(("warn", f"{nic}: {r['util']:.0%} of {r['speed']} Mb/s link used (RX {f_num(r['rx'])} / "
@@ -3104,12 +3539,20 @@ def run_gui(ctxs, good, cfg, mode):
             finally:
                 _GUI["busy"], _GUI["msg"] = False, ""
         # 2) live ticks / on-demand snapshots
-        it, last = 1, time.time()
+        it, last, last_ka = 1, time.time(), time.time()
         while not stop.is_set():
             _GUI["wake"].wait(0.5)
             _GUI["wake"].clear()
             if stop.is_set():
                 break
+            if time.time() - last_ka >= 300 and not _GUI["live"] and not _GUI["busy"]:
+                last_ka = time.time()                   # keep idle vSphere sessions alive (snapshot mode)
+                for c in ctxs:
+                    if not c.get("error") and c.get("si") is not None:
+                        try:
+                            c["si"].CurrentTime()
+                        except Exception:
+                            pass                        # expired -> refresh_inventory() reconnects on next refresh
             if _GUI["snap_req"].is_set() and not _GUI["live"]:
                 _GUI["snap_req"].clear()
                 do_snapshot()
@@ -3165,7 +3608,8 @@ def run_gui(ctxs, good, cfg, mode):
         _GUI["wake"].set()
         _GUI["window"] = None
         _quiet_webview_logger()
-    p_info("Dashboard closed - cleaning up .temp ...")
+    p_info("Dashboard closed - closing SSH connections, cleaning up .temp ...")
+    close_ssh_pool()
     cleanup_temp()
 
 
@@ -3809,7 +4253,7 @@ function vOverview(h) {
   x += kpi('Findings', `${span('crit', fc.crit)} <small>crit</small> ${span('warn', fc.warn)} <small>warn</small>`, `${fc.info} info`, fcls);
   x += '</div>';
   x += '<div class="grid g2">';
-  x += card('Findings', findingsHtml(h.findings, 9), {np: true, right: sevChips(h.findings)});
+  x += card('Findings', findingsHtml(h.findings, 9), {np: true, right: sevChips(h.findings), note: esc(h.res.findings_basis || '')});
   x += card('Datastore latency — current window', latChart(ds), {sub: `avg over ${Math.round(D.window_s / 60 * 10) / 10} min`});
   const hx = hctx(h);
   x += '</div><div class="grid g2">' + cDsIops(h, hx) + cDsLat(h, hx) + '</div><div class="grid g2">';
@@ -3890,7 +4334,8 @@ function vDevices(h) {
 function vNetwork(h) {
   const rows = Object.entries(h.res.nic || {}).filter(([, n]) => n.speed || n.rx || n.tx).map(([n, v]) => Object.assign({name: n, driver: (h.inv.nics[n] || {}).driver}, v));
   const cols = [
-    {k: 'name', l: 'vmnic', a: 'l', f: n => `<b>${esc(n.name)}</b>`}, {k: 'driver', l: 'Driver', a: 'l', f: n => esc(n.driver || '–')},
+    {k: 'name', l: 'vmnic', a: 'l', f: n => { const ip = h.res.iscsi_path || {}; return `<b>${esc(n.name)}</b>` + ((ip.nics || []).includes(n.name) ? ' ' + badge('iSCSI', 't-iSCSI') : '') + ((ip.usb || []).includes(n.name) ? ' ' + badge('USB', 'b-warn') : ''); }},
+    {k: 'driver', l: 'Driver', a: 'l', f: n => esc(n.driver || '–')},
     {k: 'speed', l: 'Link', f: n => n.speed ? `${n.speed} Mb/s` : span('crit', 'down')},
     {k: 'rx', l: 'RX MB/s', f: n => fnum(n.rx)}, {k: 'tx', l: 'TX MB/s', f: n => fnum(n.tx)},
     {k: 'util', l: 'Utilisation', f: n => bar(n.util, pC(n.util, .6, C().nic_util_warn_pct / 100), fpct(n.util))},
@@ -3898,7 +4343,7 @@ function vNetwork(h) {
     {k: 'errors', l: 'Errors', f: n => n.errors ? span('crit', fint(n.errors)) : span('dim', '0')},
   ];
   return card('Network — vmnics (iSCSI / NFS traffic path)', table('nic', cols, rows, {sort: {k: 'util', d: -1}}), {np: true, filter: 'nic',
-    note: `Utilisation = max(RX, TX) of the link speed; warning at ${C().nic_util_warn_pct} %.`}) + cNic(h, hctx(h));
+    note: `Utilisation = max(RX, TX) of the link speed; warning at ${C().nic_util_warn_pct} %.` + ((h.res.iscsi_path || {}).how ? ` · iSCSI NIC detected by ${esc(h.res.iscsi_path.how)}.` : ' · iSCSI NIC not identified yet (needs port binding or ~7 min of history with iSCSI traffic).')}) + cNic(h, hctx(h));
 }
 
 function vCpuMem(h) {
@@ -4045,6 +4490,7 @@ function guestCard(g, idx) {
   if (g.note) notes.push(esc(g.note));
   else if (!['root', ''].includes(g.remote_user || '') && !g.sudo) notes.push(`logged in as '${esc(g.remote_user)}' without sudo — only its own processes are visible`);
   const ipi = g.ip_info || {};
+  if (g.conn) s += `<div class="sub2" style="padding:8px 16px 0">${esc(g.conn)}</div>`;
   if ((ipi.tried || []).length > 1) notes.push(`IPv4 tested: ${esc(ipi.tried.join(', '))} → used ${esc(g.ip)}${(ipi.unreachable || []).length ? ` (unreachable: ${esc(ipi.unreachable.join(', '))})` : ''}`);
   if (notes.length) s += `<div class="warnbox" style="margin:12px 16px 0">${notes.join('<br>')}</div>`;
   const disks = (g.disks || []).filter(d => d.r_iops + d.w_iops >= 0.1 || d.util >= 0.01);
@@ -4178,7 +4624,7 @@ const HOST_VIEWS = [['overview', 'Overview'], ['history', 'History'], ['findings
 const ALL_VIEWS = [['summary', 'All hosts'], ['cross', 'Cross-host'], ['allfindings', 'All findings'], ['missing', 'Missing tools']];
 const HV = {overview: vOverview, datastores: vDatastores, devices: vDevices, network: vNetwork, cpumem: vCpuMem, vms: vVms, consumers: vConsumers, vdisks: vVdisks,
   guests: vGuests, inguest: vInguest, history: vHistory, missing: h => vMissing(D.hosts.length > 1 ? h.label : null),
-  findings: h => card('Findings', findingsHtml(h.findings), {np: true, right: sevChips(h.findings)})};
+  findings: h => card('Findings', findingsHtml(h.findings), {np: true, right: sevChips(h.findings), sub: esc(h.res.findings_basis || '')})};
 const AV = {summary: vSummary, cross: vCross, allfindings: vAllFindings, missing: () => vMissing(null)};
 const AV_ICON = {summary: 'summary', cross: 'cross', allfindings: 'findings', missing: 'missing'};
 
@@ -4439,7 +4885,10 @@ def analyze_all(ctxs, cfg, samples, with_guests, guest_sample_s):
     if with_guests and good and not SHUTDOWN.is_set():
         run_guest_analysis(good, cfg, guest_sample_s)
     for c in good:
-        c["findings"] = build_findings(c["inv"], c["res"], cfg)
+        hw = HISTORY.columns(c["label"], findings_window_s(cfg))
+        hall = HISTORY.columns(c["label"])
+        c["res"]["iscsi_path"] = detect_iscsi_path(c["inv"], hall)
+        c["findings"] = build_findings(c["inv"], c["res"], cfg, hw=hw, hall=hall, label=c["label"], peers=good)
     return good
 
 
@@ -4495,12 +4944,55 @@ def cross_host(ctxs, cfg):
         vms.sort(key=lambda x: x[2]["iops"] + x[2]["mbs"] * 10, reverse=True)
         out[uuid] = {"name": cl[0]["inv"]["datastores"][uuid]["name"], "type": cl[0]["inv"]["datastores"][uuid]["type"],
                      "per_host": per_host, "vms": vms, "tot_i": tot_i, "tot_m": tot_m}
+        warn, crit = cfg["latency_warn_ms"], cfg["latency_crit_ms"]
+        win = findings_window_s(cfg)
+        hws = {c["label"]: HISTORY.columns(c["label"], win) for c in cl}
+        stats = {c["label"]: ds_window_stats(hws[c["label"]], uuid, warn) for c in cl}
+        name = out[uuid]["name"]
+        if all(stats.values()):                         # ---- history based
+            slow = [(c, stats[c["label"]]) for c in cl if (stats[c["label"]]["p95"] or 0) >= warn]
+            if not slow:
+                continue
+            lvl = "crit" if any(st_["p95"] >= crit for _, st_ in slow) else "warn"
+            findings.append((lvl, f"Shared datastore '{name}': latency p95 over {win / 60:.0f} min: " + ", ".join(
+                f"{c['label']} {f_num(stats[c['label']]['p95'])} ms" for c in cl) + "."))
+            # samples (by timestamp) where any host was slow -> who loaded the LUN at that moment, over ALL hosts
+            bad_ts = set()
+            for c in cl:
+                st_ = stats[c["label"]]
+                bad_ts.update(hws[c["label"]]["t"][i] for i in st_["bad"])
+            if bad_ts:
+                load = []
+                tot_bad = 0.0
+                for c in cl:
+                    hw_ = hws[c["label"]]
+                    idx = [i for i, t in enumerate(hw_["t"]) if t in bad_ts]
+                    dso = (hw_.get("ds") or {}).get(uuid) or {"v": []}
+                    tot_bad += sum((dso["v"][i] or [0])[0] or 0 for i in idx if i < len(dso["v"])) / max(1, len(bad_ts))
+                    for i_, m_, n_, _mo in top_vms_during(hw_, idx, vms_on_ds(c["inv"], name)):
+                        load.append((i_ * len(idx) / max(1, len(bad_ts)), m_, n_, c["label"]))
+                load.sort(reverse=True)
+                arr = array_load_during(ctxs, cl[0]["inv"], uuid, bad_ts, win)
+                if arr and arr["burst"] and (not load or arr["top"][0][2] != load[0][2]):
+                    ai, am, an, ah, ads = arr["top"][0]
+                    findings.append((lvl, f"   -> the slow samples coincide with a load burst on the same storage "
+                                          f"({arr['key']}): VM '{an}' on {ah} ({ads}) {f_int(ai)} IOPS / {f_num(am)} "
+                                          f"MB/s = {min(am / arr['mbs'], 1):.0%} of all traffic to that storage then."))
+                if load and tot_bad >= 1:
+                    i_, m_, n_, hl = load[0]
+                    sh = min(i_ / tot_bad, 1.0)
+                    other = [c["label"] for c, _ in slow if c["label"] != hl]
+                    txt = (f"   -> during the slow samples ({len(bad_ts)}) the LUN ran {f_int(tot_bad)} IOPS from all "
+                           f"hosts; biggest consumer VM '{n_}' on {hl} ({f_int(i_)} IOPS, {f_num(m_)} MB/s, {sh:.0%})")
+                    if other and sh >= 0.4:
+                        txt += f" - it slows down {', '.join(other)} too"
+                    findings.append((lvl if sh >= 0.4 else "info", txt + "."))
+            continue
         slow = [(c, r) for c, r in per_host
                 if max([x for x in (r["r_lat"], r["w_lat"]) if x is not None], default=0) >= cfg["latency_warn_ms"]]
         if slow and (tot_i >= 1 or tot_m >= 0.1):
             lvl = "crit" if any(max(r["r_lat"] or 0, r["w_lat"] or 0) >= cfg["latency_crit_ms"] for _, r in slow) \
                 else "warn"
-            name = out[uuid]["name"]
             findings.append((lvl, f"Shared datastore '{name}': slow on {', '.join(c['label'] for c, _ in slow)}; "
                                   f"total load from all hosts {f_int(tot_i)} IOPS, {f_num(tot_m)} MB/s."))
             hs = ", ".join(f"{c['label']} {r['iops'] / tot_i:.0%}" for c, r in
@@ -4510,7 +5002,7 @@ def cross_host(ctxs, cfg):
             if vms:
                 c, vname, b = vms[0]
                 sh = max(b["iops"] / tot_i if tot_i >= 1 else 0, b["mbs"] / tot_m if tot_m >= 0.1 else 0)
-                other = [s for s, _ in slow if s is not c]
+                other = [s_ for s_, _ in slow if s_ is not c]
                 txt = f"   -> biggest consumer over ALL hosts: VM '{vname}' on {c['label']} ({min(sh, 1):.0%})"
                 if other:
                     txt += f" - it slows down {', '.join(o['label'] for o in other)} too"
