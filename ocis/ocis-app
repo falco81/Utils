@@ -1,0 +1,220 @@
+#!/bin/bash
+# ocis-app - manage web apps in ownCloud Infinite Scale (oCIS)
+#
+#   ocis-app list                 list installed apps
+#   ocis-app install [FILE...]    install archives (default: everything in /root/apps)
+#   ocis-app update  [FILE...]    same, but only for apps that are already installed
+#   ocis-app remove  NAME...      remove apps (an unambiguous part of the name is enough)
+
+set -uo pipefail
+umask 022
+
+INBOX=/root/apps
+ENV_FILE=/etc/ocis/ocis.env
+OCIS_USER=ocis
+SERVICE=ocis
+
+DATA_DIR=$(sed -n 's/^OCIS_BASE_DATA_PATH=//p' "$ENV_FILE" 2>/dev/null | tail -1)
+URL=$(sed -n 's/^OCIS_URL=//p' "$ENV_FILE" 2>/dev/null | tail -1)
+WEB_DIR=${DATA_DIR:-/data/ocis}/web
+APPS_DIR=$WEB_DIR/assets/apps
+VERSIONS=$INBOX/.versions
+TMP=
+
+error() { echo "ERROR: $*" >&2; }
+die() { error "$*"; exit 1; }
+usage() { sed -n '4,7s/^# *//p' "$0"; exit "${1:-0}"; }
+trap '[ -n "$TMP" ] && rm -rf "$TMP"' EXIT
+
+# ---- helpers --------------------------------------------------------------
+
+fetch_config() { curl -skf --max-time 10 "$URL/config.json"; }
+
+# directory names of the apps oCIS has actually loaded
+loaded_apps() { fetch_config | grep -o '/assets/apps/[^"]*' | cut -d/ -f4 | sort -u; }
+
+restart_ocis() {
+    echo "Restarting oCIS..."
+    systemctl restart "$SERVICE" || return 1
+    local i
+    for i in $(seq 1 30); do
+        sleep 2
+        fetch_config >/dev/null && return 0
+    done
+    return 1
+}
+
+get_version() { awk -v n="$1" '$1==n {v=$2} END {print (v=="" ? "?" : v)}' "$VERSIONS" 2>/dev/null || echo '?'; }
+
+forget_version() {
+    [ -f "$VERSIONS" ] || return 0
+    awk -v n="$1" '$1!=n' "$VERSIONS" > "$VERSIONS.new" && mv -f "$VERSIONS.new" "$VERSIONS"
+}
+
+save_version() { forget_version "$1"; echo "$1 $2" >> "$VERSIONS"; }
+
+# version from the file name: unzip-0.5.1.zip -> 0.5.1
+version_from_file() {
+    local v
+    v=$(basename "$1" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
+    echo "${v:-?}"
+}
+
+manifest_ok() {
+    python3 -I - "$1" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+try:
+    e = json.load(open(os.path.join(d, 'manifest.json'), encoding='utf-8-sig'))['entrypoint']
+    p = os.path.realpath(os.path.join(d, e))
+    ok = p.startswith(os.path.realpath(d) + os.sep) and os.path.isfile(p)
+except Exception:
+    ok = False
+sys.exit(0 if ok else 1)
+PY
+}
+
+# ---- commands -------------------------------------------------------------
+
+cmd_list() {
+    local n d state loaded
+    loaded=$(loaded_apps)
+    printf '%-48s %-10s %s\n' APP VERSION STATUS
+    for d in "$APPS_DIR"/*/; do
+        [ -d "$d" ] || continue
+        n=$(basename "$d")
+        if grep -qxF -- "$n" <<<"$loaded"; then state='loaded'; else state='NOT LOADED'; fi
+        printf '%-48s %-10s %s\n' "$n" "$(get_version "$n")" "$state"
+    done
+}
+
+cmd_install() {   # $1 = install|update, then the archives
+    local mode=$1; shift
+    local files=("$@") f x n d v i all=0 failed=0
+    if [ ${#files[@]} -eq 0 ]; then
+        all=1
+        shopt -s nullglob
+        files=("$INBOX"/*.zip "$INBOX"/*.tar.gz "$INBOX"/*.tgz)
+        shopt -u nullglob
+    fi
+    [ ${#files[@]} -gt 0 ] || die "no archive (.zip or .tar.gz) in $INBOX"
+
+    install -d -o "$OCIS_USER" -g "$OCIS_USER" -m 750 "$WEB_DIR" "$WEB_DIR/assets" "$APPS_DIR"
+    TMP=$(mktemp -d "$WEB_DIR/.ocis-app.XXXXXX") || exit 1
+    mkdir "$TMP/new" "$TMP/old"
+
+    # 1) unpack and check; nothing is changed yet
+    local -A source_of=() new_version=()
+    local count=0
+    for f in "${files[@]}"; do
+        [ -f "$f" ] || { error "$f does not exist"; failed=1; continue; }
+        count=$((count+1)); x=$TMP/x$count; mkdir "$x"
+        case $f in
+            *.zip)          unzip -qo "$f" -d "$x" </dev/null ;;
+            *.tar.gz|*.tgz) tar xzf "$f" -C "$x" --no-same-owner ;;
+            *)              false ;;
+        esac || { error "$(basename "$f") cannot be unpacked"; failed=1; continue; }
+        if [ -n "$(find "$x" ! -type f ! -type d -print -quit)" ]; then
+            error "$(basename "$f") contains links or special files, skipping"; failed=1; continue
+        fi
+        local found=0
+        for d in "$x"/*/; do
+            [ -f "$d/manifest.json" ] || continue
+            found=1; n=$(basename "$d")
+            [[ $n =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { error "invalid directory name: $n"; failed=1; continue; }
+            manifest_ok "$d" || { error "$n has an invalid manifest.json"; failed=1; continue; }
+            if [ "$mode" = update ] && [ ! -d "$APPS_DIR/$n" ]; then
+                echo "Skipping $n: not installed (use install)"; continue
+            fi
+            v=$(version_from_file "$f")
+            # never downgrade from the inbox; name the file explicitly to do it on purpose
+            i=$(get_version "$n")
+            if [ $all -eq 1 ] && [ -d "$APPS_DIR/$n" ] && [ "$i" != '?' ] && [ "$v" != "$i" ] &&
+               [ "$(printf '%s\n%s\n' "$i" "$v" | sort -V | tail -1)" = "$i" ]; then
+                echo "Skipping $(basename "$f"): newer version $i is installed"; continue
+            fi
+            # same app in several archives: the highest version wins
+            if [ -n "${new_version[$n]:-}" ]; then
+                if [ "$(printf '%s\n%s\n' "${new_version[$n]}" "$v" | sort -V | tail -1)" != "$v" ]; then
+                    echo "Skipping $(basename "$f"): found newer version ${new_version[$n]}"; continue
+                fi
+                rm -rf "${TMP:?}/new/$n"
+            fi
+            mv "${d%/}" "$TMP/new/$n"
+            new_version[$n]=$v; source_of[$n]=$f
+        done
+        [ $found -eq 1 ] || { error "$(basename "$f") is not an oCIS app (manifest.json is missing)"; failed=1; }
+    done
+    [ ${#new_version[@]} -gt 0 ] || { echo "Nothing to install."; return $failed; }
+
+    # 2) swap the directories
+    chown -R "$OCIS_USER:$OCIS_USER" "$TMP/new"
+    chmod -R u=rwX,g=rX,o= "$TMP/new"
+    for n in "${!new_version[@]}"; do
+        if [ -d "$APPS_DIR/$n" ]; then
+            echo "Updating $n: $(get_version "$n") -> ${new_version[$n]}"
+            mv "$APPS_DIR/$n" "$TMP/old/$n" || die "cannot move $n"
+        else
+            echo "Installing $n ${new_version[$n]}"
+        fi
+        mv "$TMP/new/$n" "$APPS_DIR/$n" || die "cannot save $n"
+    done
+
+    # 3) restart and verify; roll back whatever did not load
+    local loaded rolled_back=0
+    if restart_ocis; then loaded=$(loaded_apps); else loaded=; error "oCIS does not respond after the restart, rolling back"; fi
+    for n in "${!new_version[@]}"; do
+        if grep -qxF -- "$n" <<<"$loaded"; then
+            save_version "$n" "${new_version[$n]}"
+            case ${source_of[$n]} in "$INBOX"/*) rm -f "${source_of[$n]}" ;; esac
+        else
+            error "$n was not loaded, rolling back"
+            rm -rf "${APPS_DIR:?}/$n"
+            [ -d "$TMP/old/$n" ] && mv "$TMP/old/$n" "$APPS_DIR/$n"
+            rolled_back=1; failed=1
+        fi
+    done
+    [ $rolled_back -eq 0 ] || restart_ocis || error "oCIS is not running: journalctl -u $SERVICE -n 40 --no-pager"
+    echo; cmd_list
+    return $failed
+}
+
+cmd_remove() {
+    [ $# -gt 0 ] || usage 1
+    local h n matches=() candidates
+    for h in "$@"; do
+        if [[ $h =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ -d "$APPS_DIR/$h" ]; then
+            matches+=("$h"); continue
+        fi
+        mapfile -t candidates < <(ls -1 "$APPS_DIR" 2>/dev/null | grep -iF -- "$h")
+        case ${#candidates[@]} in
+            1) matches+=("${candidates[0]}") ;;
+            0) die "app '$h' is not installed" ;;
+            *) die "'$h' matches several apps: ${candidates[*]}" ;;
+        esac
+    done
+    for n in "${matches[@]}"; do
+        echo "Removing $n"
+        rm -rf "${APPS_DIR:?}/${n:?}"
+        forget_version "$n"
+    done
+    restart_ocis || die "oCIS does not respond: journalctl -u $SERVICE -n 40 --no-pager"
+    echo; cmd_list
+}
+
+# ---- start ----------------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || die "run this as root"
+[ -n "$URL" ] || die "OCIS_URL is missing in $ENV_FILE"
+mkdir -p "$INBOX"
+[ -f "$INBOX/.verze" ] && [ ! -f "$VERSIONS" ] && mv "$INBOX/.verze" "$VERSIONS"   # old file name
+exec 9>/run/ocis-app.lock
+flock -n 9 || die "ocis-app is already running"
+
+case ${1:-} in
+    list)           cmd_list ;;
+    install|update) cmd_install "$@" ;;
+    remove)         shift; cmd_remove "$@" ;;
+    ''|-h|--help)   usage 0 ;;
+    *)              usage 1 ;;
+esac
