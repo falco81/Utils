@@ -19,6 +19,7 @@ The resulting JSON contains secret keys - do not share it.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import subprocess
@@ -224,28 +225,42 @@ async def run() -> int:
     headers = {"Accept": "application/json", "User-Agent": "ZIGMon-key-dump"}
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-        print(f"\n{C_Q}Signing in to the Yeelock cloud ...{R}")
         form = {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
-        body = token_body(zone, username, password)
-        try:
-            # A form body (what works with the real cloud); a server that wants the fields as URL parameters (as
-            # yeehack sends them) answers invalid_request - then, and only then, once more that way.
-            async with session.post(TOKEN_URL, data=body.encode(), headers=form) as resp:
-                status, text = resp.status, await resp.text()
-            if status == 400 and "invalid_request" in text:
-                async with session.post(f"{TOKEN_URL}?{body}", data=b"", headers=form) as resp:
+
+        async def sign_in(pw: str):
+            body = token_body(zone, username, pw)
+            try:
+                # A form body (what works with the real cloud); a server that wants the fields as URL parameters (as
+                # yeehack sends them) answers invalid_request - then, and only then, once more that way.
+                async with session.post(TOKEN_URL, data=body.encode(), headers=form) as resp:
                     status, text = resp.status, await resp.text()
-        except aiohttp.ClientError as e:
-            print(f"{C_ERR}Could not reach api.yeeloc.com: {e.__class__.__name__}: {e}{R}")
-            return 1
-        finally:
-            body = ""
-        try:
-            answer = json.loads(text)
-        except ValueError:
-            answer = None
-        token = answer.get("access_token") if isinstance(answer, dict) else None
-        if status != 200 or not isinstance(token, str) or not token:
+                if status == 400 and "invalid_request" in text:
+                    async with session.post(f"{TOKEN_URL}?{body}", data=b"", headers=form) as resp:
+                        status, text = resp.status, await resp.text()
+            finally:
+                body = ""
+            try:
+                answer = json.loads(text)
+            except ValueError:
+                answer = None
+            tok = answer.get("access_token") if isinstance(answer, dict) else None
+            return status, answer, (tok if isinstance(tok, str) and tok else None)
+
+        # (5.96.1) a refused sign-in is tried once more by itself (the cloud refused a right password once and took it
+        # the next time), then the password is asked again - up to three times - instead of ending at once
+        token, tries = None, 0
+        while token is None:
+            print(f"\n{C_Q}Signing in to the Yeelock cloud ...{R}")
+            try:
+                status, answer, token = await sign_in(password)
+                if token is None and status in (400, 401) and tries == 0:
+                    await asyncio.sleep(2)
+                    status, answer, token = await sign_in(password)
+            except aiohttp.ClientError as e:
+                print(f"{C_ERR}Could not reach api.yeeloc.com: {e.__class__.__name__}: {e}{R}")
+                return 1
+            if token is not None:
+                break
             said = cloud_said(answer, password)
             if status in (400, 401):
                 print(f"{C_ERR}Login failed: the Yeelock account rejected it (dialling code, phone number, password?){R}")
@@ -253,7 +268,10 @@ async def run() -> int:
                 print(f"{C_ERR}Login failed: unexpected answer from the Yeelock cloud (HTTP {status}){R}")
             if said:
                 print(f"{C_WARN}The cloud said: \"{said}\" (HTTP {status}){R}")
-            return 1
+            tries += 1
+            if status not in (400, 401) or tries >= 3:
+                return 1
+            password = ask("Yeelock password again (not shown)", secret=True)
         password = ""
         print(f"{C_OK}Signed in.{R} Listing locks ...")
 
